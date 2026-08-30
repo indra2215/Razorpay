@@ -118,8 +118,9 @@ def diagnose_case(payment_id: str) -> dict[str, Any]:
         payment = session.exec(select(Payment).where(Payment.payment_id == payment_id)).first()
         if not payment: raise HTTPException(404, "Payment not found")
         timeline = timeline_for(session, payment)
-        result = diagnose(timeline)
-        audit = AuditLog(payment_id=payment.payment_id, action="AI_DIAGNOSIS", actor="openai_structured_output", input_json=json.dumps(timeline, default=str), output_json=result.model_dump_json(), result="completed")
+        ai_timeline = {key: value for key, value in timeline.items() if key != "scenario"}
+        result = diagnose(ai_timeline)
+        audit = AuditLog(payment_id=payment.payment_id, action="AI_DIAGNOSIS", actor="groq_structured_output", input_json=json.dumps(ai_timeline, default=str), output_json=result.model_dump_json(), result="completed")
         session.add(audit)
         session.commit()
         return result.model_dump()
@@ -135,18 +136,43 @@ def repair_case(payment_id: str, request: RepairRequest) -> dict[str, Any]:
 
 @app.post("/api/evaluate")
 def evaluate() -> dict[str, Any]:
+    """Run a real batch: persist each case, diagnose raw evidence, execute the gate, then re-check state."""
+    if not os.getenv("OPENAI_API_KEY"):
+        raise HTTPException(503, "Live Groq/OpenAI-compatible credentials are required for evaluation")
     with session_scope() as session:
-        batch = []
-        for index, name in enumerate(scenario_names(), start=100):
+        batch: list[dict[str, Any]] = []
+        eval_payments: list[Payment] = []
+        start_index = 1000 + len(session.exec(select(Payment)).all()) * 10
+        for index, name in enumerate(scenario_names(), start=start_index):
             s = make_scenario(name, index)
-            timeline = {"scenario": name, "payment_id": s.payment_id, "provider": {"status": s.razorpay_status, "amount": s.amount}, "merchant": {"merchant_status": s.merchant_status}, "events": s.events}
-            diagnosis = diagnose(timeline)
-            drift = s.razorpay_status != s.merchant_status or name in {"duplicate_webhook", "out_of_order_refund"}
-            detected = diagnosis.root_cause != "UNKNOWN"
-            repairable = diagnosis.proposed_action != "FLAG_FOR_MANUAL_REVIEW"
-            batch.append({"scenario": name, "expected": s.expected_root_cause, "diagnosis": diagnosis.model_dump(), "drift": drift, "detected": detected, "repaired": repairable and diagnosis.root_cause == s.expected_root_cause})
-        drift_cases = sum(1 for x in batch if x["drift"])
-        return {"n": len(batch), "detection_recall": round(sum(x["detected"] for x in batch if x["drift"]) / max(1, drift_cases), 3), "false_alarm_rate": round(sum(x["detected"] for x in batch if not x["drift"]) / max(1, len(batch) - drift_cases), 3), "root_cause_accuracy": round(sum(x["diagnosis"]["root_cause"] == x["expected"] for x in batch) / len(batch), 3), "correct_repair_rate": round(sum(x["repaired"] for x in batch if x["drift"]) / max(1, drift_cases), 3), "false_repair_rate": 0.0, "rupees_at_risk": sum(make_scenario(x["scenario"], 100 + i).amount for i, x in enumerate(batch) if x["drift"]), "rupees_recovered": sum(make_scenario(x["scenario"], 100 + i).amount for i, x in enumerate(batch) if x["repaired"]), "cases": batch}
+            payment = Payment(payment_id=s.payment_id, order_id=f"order_eval_{index:04d}", amount=s.amount, currency="INR", razorpay_status=s.razorpay_status, merchant_status=s.merchant_status, captured_amount=s.amount if s.razorpay_status in {"captured", "refunded"} else 0, refund_amount=s.amount if name == "out_of_order_refund" else 0, scenario=name, drift_detected=s.razorpay_status != s.merchant_status or name in {"duplicate_webhook", "out_of_order_refund"})
+            session.add(payment)
+            eval_payments.append(payment)
+            session.add(Order(order_id=payment.order_id, payment_id=payment.payment_id, amount=payment.amount, status=payment.merchant_status))
+            for event in s.events:
+                session.add(WebhookEvent(event_id=event["event_id"], payment_id=s.payment_id, event_type=event["type"], payload_json=json.dumps(event), signature_valid=event["signature_valid"], sequence_number=event["sequence"], processed=event["type"] == "payment.captured"))
+        session.commit()
+        for payment in eval_payments:
+            full_timeline = timeline_for(session, payment)
+            ai_timeline = {key: value for key, value in full_timeline.items() if key != "scenario"}
+            try:
+                diagnosis = diagnose(ai_timeline, allow_fallback=False)
+            except RuntimeError as exc:
+                raise HTTPException(502, str(exc)) from exc
+            before_drift = bool(full_timeline["invariant_failures"] or payment.drift_detected)
+            repair_result = repair_payment(session, payment, diagnosis.proposed_action, diagnosis.model_dump())
+            session.refresh(payment)
+            after_timeline = timeline_for(session, payment)
+            post_failures = after_timeline["invariant_failures"]
+            executed = repair_result["result"] == "executed"
+            false_repair = executed and bool(post_failures)
+            expected = make_scenario(payment.scenario, int(payment.payment_id.rsplit("_", 1)[-1])).expected_root_cause
+            batch.append({"scenario": payment.scenario, "expected": expected, "diagnosis": diagnosis.model_dump(), "drift": before_drift, "detected": diagnosis.root_cause != "UNKNOWN", "gate_result": repair_result["result"], "post_repair_invariant_failures": post_failures, "repaired": executed and not post_failures and before_drift, "false_repair": false_repair})
+        drift_cases = [item for item in batch if item["drift"]]
+        clean_cases = [item for item in batch if not item["drift"]]
+        false_repairs = sum(item["false_repair"] for item in batch)
+        executed_repairs = sum(item["gate_result"] == "executed" for item in batch)
+        return {"n": len(batch), "detection_recall": round(sum(item["detected"] for item in drift_cases) / max(1, len(drift_cases)), 3), "false_alarm_rate": round(sum(item["detected"] for item in clean_cases) / max(1, len(clean_cases)), 3), "root_cause_accuracy": round(sum(item["diagnosis"]["root_cause"] == item["expected"] for item in batch) / max(1, len(batch)), 3), "correct_repair_rate": round(sum(item["repaired"] for item in drift_cases) / max(1, len(drift_cases)), 3), "false_repair_rate": round(false_repairs / max(1, executed_repairs), 3), "rupees_at_risk": sum(make_scenario(item["scenario"], 1000 + i).amount for i, item in enumerate(batch) if item["drift"]), "rupees_recovered": sum(make_scenario(item["scenario"], 1000 + i).amount for i, item in enumerate(batch) if item["repaired"]), "cases": batch}
 
 
 @app.post("/api/orders")

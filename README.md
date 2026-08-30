@@ -17,7 +17,7 @@ Open `http://localhost:8000`. The dashboard starts with synthetic cases, so the 
 
 ## Optional live integrations
 
-Copy `.env.example` to `.env` and provide Razorpay test credentials plus an OpenAI-compatible endpoint. The AI adapter uses strict JSON Schema output and defaults to `gpt-5-mini` through the configured endpoint. Razorpay webhook verification uses the official SDK signature helper.
+Copy `.env.example` to `.env` and provide Razorpay test credentials plus an OpenAI-compatible endpoint. The AI adapter uses a strict function/tool-call schema and defaults to `llama-3.3-70b-versatile` when a `gsk_` Groq key is configured. Evaluation refuses to run without a live AI credential; the case viewer may still use its explicitly labeled offline fallback when no key is present. Razorpay webhook verification uses the official SDK signature helper.
 
 ```bash
 cp .env.example .env
@@ -45,4 +45,4 @@ For Razorpay webhooks, expose `/webhooks/razorpay` through a tunnel and configur
 pytest -q
 ```
 
-The tests cover all invariant functions, all four deterministic fault scenarios, repair blocking, and the exact same repair attempted twice.
+The tests cover all invariant functions, all four deterministic fault scenarios, repair blocking, the exact same repair attempted twice, and audit-log outcomes for both executed and blocked repairs.

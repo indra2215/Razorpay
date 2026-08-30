@@ -11,7 +11,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
-from sqlalchemy import create_engine, text
 from sqlmodel import Field, SQLModel, Session, create_engine as sqlmodel_engine
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./recovery.db")

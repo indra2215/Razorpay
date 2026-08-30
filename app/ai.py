@@ -34,21 +34,36 @@ def fallback_diagnosis(timeline: dict[str, Any]) -> Diagnosis:
     return Diagnosis(root_cause=cause, confidence=confidence, explanation=explanation, proposed_action=action)
 
 
-def diagnose(timeline: dict[str, Any]) -> Diagnosis:
+def diagnose(timeline: dict[str, Any], *, allow_fallback: bool = True) -> Diagnosis:
     if not os.getenv("OPENAI_API_KEY"):
-        return fallback_diagnosis(timeline)
+        if allow_fallback:
+            return fallback_diagnosis(timeline)
+        raise RuntimeError("A live Groq/OpenAI-compatible API key is required for evaluation")
     try:
         from openai import OpenAI
-        client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"), base_url=os.getenv("OPENAI_API_BASE") or None)
+        api_key = os.getenv("GROQ_API_KEY") or os.getenv("OPENAI_API_KEY")
+        configured_base = os.getenv("OPENAI_API_BASE")
+        base_url = "https://api.groq.com/openai/v1" if api_key and api_key.startswith("gsk_") else (configured_base or None)
+        model = os.getenv("GROQ_MODEL") or os.getenv("OPENAI_MODEL") or ("llama-3.3-70b-versatile" if api_key and api_key.startswith("gsk_") else "gpt-5-mini")
+        client = OpenAI(api_key=api_key, base_url=base_url)
+        diagnosis_schema = {"type": "object", "properties": {"root_cause": {"type": "string", "enum": ROOT_CAUSES}, "confidence": {"type": "number", "minimum": 0, "maximum": 1}, "explanation": {"type": "string"}, "proposed_action": {"type": "string", "enum": REPAIR_ACTIONS}}, "required": ["root_cause", "confidence", "explanation", "proposed_action"], "additionalProperties": False}
         response = client.chat.completions.create(
-            model=os.getenv("OPENAI_MODEL", "gpt-5-mini"),
+            model=model,
             messages=[
-                {"role": "system", "content": "You diagnose payment state drift from evidence. Output only the schema. Never invent actions outside the enums. AI cannot execute changes."},
+                {"role": "system", "content": "Diagnose payment state drift from the evidence. You must call payment_diagnosis exactly once. Never invent values outside the enums. AI cannot execute changes."},
                 {"role": "user", "content": json.dumps(timeline, default=str)},
             ],
-            response_format={"type": "json_schema", "json_schema": {"name": "payment_diagnosis", "strict": True, "schema": {"type": "object", "properties": {"root_cause": {"type": "string", "enum": ROOT_CAUSES}, "confidence": {"type": "number", "minimum": 0, "maximum": 1}, "explanation": {"type": "string"}, "proposed_action": {"type": "string", "enum": REPAIR_ACTIONS}}, "required": ["root_cause", "confidence", "explanation", "proposed_action"], "additionalProperties": False}}},
-            max_completion_tokens=500,
+            tools=[{"type": "function", "function": {"name": "payment_diagnosis", "description": "Return the typed diagnosis and proposed repair action.", "parameters": diagnosis_schema, "strict": True}}],
+            tool_choice="required",
+            max_tokens=500,
         )
-        return Diagnosis.model_validate_json(response.choices[0].message.content)
-    except Exception:
-        return fallback_diagnosis(timeline)
+        if getattr(response, "error", None):
+            raise RuntimeError(str(response.error))
+        if not response.choices:
+            raise ValueError("Model returned no choices")
+        tool_calls = response.choices[0].message.tool_calls or []
+        if not tool_calls:
+            raise ValueError("Model returned no structured diagnosis tool call")
+        return Diagnosis.model_validate_json(tool_calls[0].function.arguments)
+    except Exception as exc:
+        raise RuntimeError(f"Live diagnosis failed: {exc}") from exc

@@ -37,3 +37,46 @@ def test_invariant_report_surfaces_drift():
 
 def payment_state_drift(scenario):
     return scenario.razorpay_status != scenario.merchant_status or scenario.name in {"duplicate_webhook", "out_of_order_refund"}
+
+
+def test_repair_executes_once_then_blocks_duplicate():
+    from uuid import uuid4
+    from sqlmodel import Session, select
+    from app.db import AuditLog, Order, Payment, engine, init_db
+    from app.repair import repair_payment
+
+    init_db()
+    payment_id = f"pay_test_idempotency_{uuid4().hex[:10]}"
+    with Session(engine) as session:
+        payment = Payment(payment_id=payment_id, order_id=f"order_test_idempotency_{uuid4().hex[:10]}", amount=5000, razorpay_status="captured", merchant_status="created", captured_amount=5000)
+        session.add(payment)
+        session.add(Order(order_id=payment.order_id, payment_id=payment.payment_id, amount=payment.amount, status="created"))
+        session.commit()
+        session.refresh(payment)
+        first = repair_payment(session, payment, "UPDATE_ORDER_STATUS", {"root_cause": "WEBHOOK_LOST"})
+        session.refresh(payment)
+        second = repair_payment(session, payment, "UPDATE_ORDER_STATUS", {"root_cause": "WEBHOOK_LOST"})
+        logs = session.exec(select(AuditLog).where(AuditLog.payment_id == payment_id)).all()
+
+    assert first["result"] == "executed"
+    assert second["result"] == "blocked"
+    assert second["reason"] == "idempotency_key_consumed"
+    assert [log.result for log in logs] == ["executed", "blocked"]
+
+
+def test_repair_blocks_manual_review_action():
+    from uuid import uuid4
+    from sqlmodel import Session
+    from app.db import Payment, engine, init_db
+    from app.repair import repair_payment
+
+    init_db()
+    with Session(engine) as session:
+        payment = Payment(payment_id=f"pay_test_manual_{uuid4().hex[:10]}", order_id=f"order_test_manual_{uuid4().hex[:10]}", amount=1000, razorpay_status="refunded", merchant_status="captured", captured_amount=1000, refund_amount=1000)
+        session.add(payment)
+        session.commit()
+        session.refresh(payment)
+        result = repair_payment(session, payment, "FLAG_FOR_MANUAL_REVIEW", {"root_cause": "OUT_OF_ORDER_REFUND"})
+
+    assert result["result"] == "blocked"
+    assert result["reason"] == "manual_review_required"
